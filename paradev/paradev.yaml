@@ -1,16 +1,20 @@
 # syntax=docker/sandbox-kit:3
 schemaVersion: "3"
 kind: mixin
-version: "0.4.0"
+version: "0.6.0"
 displayName: Paradev
 description: >-
   Installs the Paradev desktop app (formerly Superset) in the sandbox and
   opens it in a window on the host desktop via --display.
+  Use together with the desktop-base kit (and xkb-display for non-US keyboards).
 capabilities:
   - type: com.docker.sandbox/network-policy@1
     config:
       install:
         allow:
+          - "deb.debian.org"
+          - "security.debian.org"
+          - "dhi.io"
           - "archive.ubuntu.com"
           - "security.ubuntu.com"
           - "ports.ubuntu.com"
@@ -18,12 +22,12 @@ capabilities:
           - "github.com"
           - "objects.githubusercontent.com"
           - "release-assets.githubusercontent.com"
-          # TODO: add the host of PARADEV_DEB_URL if it is not GitHub
       runtime:
         allow:
+          - "api.paradev.com"
           - "github.com"
           - "api.github.com"
-          # TODO: add Paradev backend hosts, see `sbx policy log <sandbox>`
+          # TODO: add other Paradev backend hosts, see `sbx policy log <sandbox>`
 
   - type: com.docker.sandbox/agent-context@1
     config:
@@ -32,25 +36,12 @@ capabilities:
         To reopen a closed window, run `paradev &`.
         If no window appears, check that the sandbox was created with --display.
 
-        Keyboard: the sbx display sends a US-only keymap, so Paradev runs inside
-        a nested `sway` compositor with its own layout (default cz,us,
-        Alt+Shift switches). Override: `PARADEV_XKB_LAYOUT=de paradev &`.
-        Run without sway (US keymap): `PARADEV_XKB_LAYOUT= paradev &`.
-
-        Clipboard: copying in Paradev is synced to the host clipboard by
-        paradev-clipboard-bridge (log: /tmp/paradev-clipboard.log). Host ->
-        Paradev sync is opt-in: `PARADEV_CLIPBOARD_IN=1 paradev &` (also needs
-        `sbx settings set clipboard.textPaste true` on the host).
-
-        sbx host helpers (clipboard, browser-open) need SBX_HOST_SESSION_ID. Paradev
-        started at boot reads it from /tmp/sbx-host-session-id, which every
-        interactive bash in the sandbox writes. If copy or browser-open fails
-        with HTTP 500, open a sandbox shell once (or restart Paradev from it).
-
-        Sign-in: URLs Paradev opens go to the host browser via sbx's xdg-open
-        and are logged to /tmp/paradev-open-url.log. After signing in, the
-        browser lands on a failing http://127.0.0.1:51741/auth/callback?... page;
-        copy that URL and run `paradev-auth '<URL>'` in the sandbox.
+        Sign-in: Paradev opens the sign-in page in the host browser. After
+        signing in, the browser ends on a failing
+        http://127.0.0.1:51741/auth/callback?... page (that port only exists in
+        the sandbox). Copy that URL and run `paradev-auth '<URL>'` in the sandbox.
+        If the browser doesn't open, the sign-in URL is printed in
+        /var/log/sbx-kit-startup.log ("Open this URL in your browser").
 
   - type: com.docker.sandbox/lifecycle@1
     config:
@@ -62,14 +53,12 @@ capabilities:
               set -euo pipefail
               # ── EDIT HERE ────────────────────────────────────────────────
               PARADEV_VERSION="2.0.16"
-              PARADEV_DEB_URL="https://github.com/ParadevAI/Paradev/releases/download/desktop-v2.0.16/paradev-2.0.16-amd64.deb"
+              PARADEV_DEB_URL="https://github.com/ParadevAI/Paradev/releases/download/desktop-v${PARADEV_VERSION}/paradev-${PARADEV_VERSION}-amd64.deb"
               # ─────────────────────────────────────────────────────────────
 
               export DEBIAN_FRONTEND=noninteractive
               apt-get update
-              apt-get install -y --no-install-recommends \
-                ca-certificates curl dbus-x11 \
-                sway wl-clipboard locales libx11-data libnss3-tools
+              apt-get install -y --no-install-recommends ca-certificates curl dbus-x11
 
               # Electron runtime libs not declared in the .deb.
               # Ubuntu 24.04+/Debian 13+ use *t64 names, fall back to old names.
@@ -86,23 +75,6 @@ capabilities:
                 libxrandr2 libdrm2 libpango-1.0-0 libcairo2 libxshmfence1 \
                 libnspr4 libnss3 libwayland-client0 libwayland-egl1
 
-              # Compose table for dead keys (ú, ů, ď, ť, …) needs a UTF-8 locale.
-              # DHI images have no /etc/locale.gen, so call localedef directly.
-              # Non-fatal: without it only dead keys are affected.
-              localedef -i cs_CZ -f UTF-8 cs_CZ.UTF-8 \
-                || echo "WARN: cs_CZ.UTF-8 locale not generated, dead keys may not work" >&2
-
-              # sbx host helpers (clipboard, browser-open) need SBX_HOST_SESSION_ID,
-              # which interactive sbx shells have but startup commands don't.
-              # Record it from every interactive bash so Paradev can pick it up.
-              cat >> /etc/bash.bashrc <<'EOF'
-
-              # paradev kit: share the sbx host session with apps started at boot
-              if [ -n "${SBX_HOST_SESSION_ID:-}" ]; then
-                (umask 077; printf '%s' "$SBX_HOST_SESSION_ID" > /tmp/sbx-host-session-id) 2>/dev/null || true
-              fi
-              EOF
-
               curl -fsSL -o /tmp/paradev.deb "$PARADEV_DEB_URL"
               apt-get install -y /tmp/paradev.deb
               rm -f /tmp/paradev.deb
@@ -117,155 +89,32 @@ capabilities:
             #!/usr/bin/env bash
             set -euo pipefail
 
-            OUTER_DISPLAY=/run/display/wayland-0
-            if [ ! -S "$OUTER_DISPLAY" ]; then
-              echo "Paradev: no display socket at $OUTER_DISPLAY." >&2
+            if [ ! -S /run/display/wayland-0 ]; then
+              echo "Paradev: no display socket at /run/display/wayland-0." >&2
               echo "Recreate the sandbox with: sbx create ... --display --kit <path-to-kit>" >&2
               exit 1
             fi
 
             HOME_DIR="$(getent passwd 1000 | cut -d: -f6)"
             export HOME="$HOME_DIR"
-            export WAYLAND_DISPLAY="$OUTER_DISPLAY"
-            export PARADEV_OUTER_DISPLAY="$OUTER_DISPLAY"
-            # xdg-open shim first (logs URL, then hands it to sbx's xdg-open)
-            export PATH="/home/agent/.local/bin:$PATH"
-            export LANG="${LANG:-C.UTF-8}"
-            if locale -a 2>/dev/null | grep -qi '^cs_CZ\.utf-\?8$'; then
-              export LC_CTYPE=cs_CZ.UTF-8
-            fi
+            export WAYLAND_DISPLAY=/run/display/wayland-0
 
-            # sbx host session (see /etc/bash.bashrc hook); helpers re-read it later
-            if [ -z "${SBX_HOST_SESSION_ID:-}" ] && [ -r /tmp/sbx-host-session-id ]; then
-              SBX_HOST_SESSION_ID="$(cat /tmp/sbx-host-session-id)"
-              export SBX_HOST_SESSION_ID
-            fi
+            # Optional companion kits; each falls back gracefully when absent.
+            #   desktop-base: sbx proxy CA trust (net_error -202), host session for
+            #                 clipboard and browser, UTF-8 locale
+            #   xkb-display:  nested compositor with your keyboard layout
+            # shellcheck disable=SC1091
+            [ -r /home/agent/.local/bin/sbx-desktop-env.sh ] && . /home/agent/.local/bin/sbx-desktop-env.sh
+            # shellcheck disable=SC1091
+            [ -r /home/agent/.local/bin/xkb-display-env.sh ] && . /home/agent/.local/bin/xkb-display-env.sh
 
-            # Chromium trusts only its NSS db, not the system CA store, so the
-            # sbx TLS proxy CA must be imported there (else net_error -202).
-            PROXY_CA=/usr/local/share/ca-certificates/proxy-ca.crt
-            if [ ! -f "$PROXY_CA" ] && [ -n "${PROXY_CA_CERT_B64:-}" ]; then
-              PROXY_CA="$(mktemp)"
-              printf '%s' "$PROXY_CA_CERT_B64" | base64 -d > "$PROXY_CA"
-            fi
-            if [ -f "$PROXY_CA" ] && command -v certutil >/dev/null; then
-              NSSDB="$HOME/.pki/nssdb"
-              mkdir -p "$NSSDB" && chmod 700 "$HOME/.pki" "$NSSDB"
-              [ -f "$NSSDB/cert9.db" ] || certutil -d "sql:$NSSDB" -N --empty-password
-              # re-import on every start: the proxy CA can differ per sandbox
-              certutil -d "sql:$NSSDB" -D -n "sbx-proxy-ca" >/dev/null 2>&1 || true
-              certutil -d "sql:$NSSDB" -A -t "C,," -n "sbx-proxy-ca" -i "$PROXY_CA" \
-                || echo "WARN: failed to import sbx proxy CA into NSS db" >&2
-            fi
-
-            ELECTRON_FLAGS="--ozone-platform=wayland --disable-gpu --disable-gpu-compositing --no-sandbox --disable-dev-shm-usage"
-
-            # Empty value: no nested compositor, US keymap, native clipboard
-            XKB_LAYOUT="${PARADEV_XKB_LAYOUT-cz,us}"
-            if [ -z "$XKB_LAYOUT" ]; then
-              # shellcheck disable=SC2086
-              exec dbus-run-session paradev-desktop $ELECTRON_FLAGS "$@"
-            fi
-
-            # sbx display sends a US-only keymap; a nested wlroots compositor
-            # applies its own keymap to the raw keycodes from the host.
-            # sway (unlike cage) supports wlr-data-control, needed for the
-            # clipboard bridge.
-            export XDG_RUNTIME_DIR="/tmp/xdg-$(id -u)"
-            mkdir -p "$XDG_RUNTIME_DIR" && chmod 700 "$XDG_RUNTIME_DIR"
-            export WLR_BACKENDS=wayland
-            export WLR_RENDERER=pixman
-
-            conf="$XDG_RUNTIME_DIR/paradev-sway.conf"
-            cat > "$conf" <<EOF
-            xwayland disable
-            default_border none
-            default_floating_border none
-            input type:keyboard {
-                xkb_layout ${XKB_LAYOUT}
-                xkb_options ${PARADEV_XKB_OPTIONS:-grp:alt_shift_toggle}
-            }
-            exec /home/agent/.local/bin/paradev-clipboard-bridge
-            exec sh -c 'dbus-run-session paradev-desktop ${ELECTRON_FLAGS}; swaymsg exit'
-            EOF
-
-            exec sway --config "$conf"
-
-        # Syncs the clipboard between the nested sway (Paradev) and the host,
-        # using sbx's own clipboard helpers in /usr/local/bin.
-        - path: /home/agent/.local/bin/paradev-clipboard-bridge
-          mode: "0755"
-          content: |
-            #!/usr/bin/env bash
-            set -uo pipefail
-            exec >>/tmp/paradev-clipboard.log 2>&1
-            echo "[$(date -Is)] bridge start inner=$WAYLAND_DISPLAY outer=$PARADEV_OUTER_DISPLAY in=${PARADEV_CLIPBOARD_IN:-0}"
-
-            export PARADEV_INNER_DISPLAY="$WAYLAND_DISPLAY"
-            export PARADEV_CLIP_STATE="$XDG_RUNTIME_DIR/paradev-clip.sha"
-            : > "$PARADEV_CLIP_STATE"
-
-            # Paradev -> host: real wl-paste (data-control on sway) feeds sbx's wl-copy
-            /usr/bin/wl-paste --type text --watch /home/agent/.local/bin/paradev-clip-out &
-
-            # Host -> Paradev (opt-in): poll sbx's wl-paste, push into sway.
-            # Off by default: it copies every host clipboard change into the sandbox.
-            if [ "${PARADEV_CLIPBOARD_IN:-0}" = "1" ]; then
-              tmp="$(mktemp)"
-              while sleep 1; do
-                [ -r /tmp/sbx-host-session-id ] && { SBX_HOST_SESSION_ID="$(cat /tmp/sbx-host-session-id)"; export SBX_HOST_SESSION_ID; }
-                WAYLAND_DISPLAY="$PARADEV_OUTER_DISPLAY" /usr/local/bin/wl-paste --no-newline >"$tmp" 2>/dev/null \
-                  || WAYLAND_DISPLAY="$PARADEV_OUTER_DISPLAY" /usr/local/bin/wl-paste >"$tmp" 2>/dev/null \
-                  || continue
-                [ -s "$tmp" ] || continue
-                sum="$(sha256sum <"$tmp" | cut -d' ' -f1)"
-                [ "$sum" = "$(cat "$PARADEV_CLIP_STATE")" ] && continue
-                echo "$sum" >"$PARADEV_CLIP_STATE"
-                /usr/bin/wl-copy <"$tmp"
-                echo "[$(date -Is)] host -> paradev ($(wc -c <"$tmp") B)"
-              done &
-            fi
-
-            wait
-
-        - path: /home/agent/.local/bin/paradev-clip-out
-          mode: "0755"
-          content: |
-            #!/usr/bin/env bash
-            set -uo pipefail
-            # Called by wl-paste --watch with the new selection on stdin
-            [ "${CLIPBOARD_STATE:-data}" = "data" ] || exit 0
-            # freshest sbx host session from the last interactive shell
-            if [ -r /tmp/sbx-host-session-id ]; then
-              SBX_HOST_SESSION_ID="$(cat /tmp/sbx-host-session-id)"; export SBX_HOST_SESSION_ID
-            fi
-            tmp="$(mktemp)"; trap 'rm -f "$tmp"' EXIT
-            cat >"$tmp"
-            [ -s "$tmp" ] || exit 0
-            sum="$(sha256sum <"$tmp" | cut -d' ' -f1)"
-            [ "$sum" = "$(cat "$PARADEV_CLIP_STATE" 2>/dev/null)" ] && exit 0
-            echo "$sum" >"$PARADEV_CLIP_STATE"
-            if WAYLAND_DISPLAY="$PARADEV_OUTER_DISPLAY" /usr/local/bin/wl-copy <"$tmp"; then
-              echo "[$(date -Is)] paradev -> host ($(wc -c <"$tmp") B)"
-            else
-              echo "[$(date -Is)] paradev -> host FAILED"
-            fi
-
-        # Electron's shell.openExternal() calls xdg-open. Log the URL (fallback
-        # for manual opening), then hand it to sbx's host-browser helper.
-        - path: /home/agent/.local/bin/xdg-open
-          mode: "0755"
-          content: |
-            #!/bin/sh
-            printf '%s\n' "$1" >> /tmp/paradev-open-url.log
-            if [ -r /tmp/sbx-host-session-id ]; then
-              SBX_HOST_SESSION_ID="$(cat /tmp/sbx-host-session-id)"; export SBX_HOST_SESSION_ID
-            fi
-            if [ -x /usr/local/bin/xdg-open ]; then
-              WAYLAND_DISPLAY="${PARADEV_OUTER_DISPLAY:-$WAYLAND_DISPLAY}" \
-                exec /usr/local/bin/xdg-open "$@"
-            fi
-            printf '[paradev] open on host: %s\n' "$1" >&2
+            exec dbus-run-session paradev-desktop \
+              --ozone-platform=wayland \
+              --disable-gpu \
+              --disable-gpu-compositing \
+              --no-sandbox \
+              --disable-dev-shm-usage \
+              "$@"
 
         # Finish OAuth: the browser on the host redirects to
         # http://127.0.0.1:51741/auth/callback?... which only exists in the sandbox.
@@ -282,6 +131,8 @@ capabilities:
               "http://127.0.0.1:${port}/auth/callback?${query}"
 
       startup:
+        # List this kit after desktop-base and xkb-display:
+        #   --kit ./desktop-base --kit ./xkb-display --kit ./paradev
         - command:
             - setpriv
             - --reuid=1000
@@ -290,5 +141,5 @@ capabilities:
             - /home/agent/.local/bin/paradev
           user: "0"
           background: true
-          env: [WORKSPACE_DIR, PATH, SBX_HOST_SESSION_ID, PROXY_CA_CERT_B64]
+          env: [WORKSPACE_DIR, PATH, SBX_HOST_SESSION_ID]
           description: Launch Paradev on the host display

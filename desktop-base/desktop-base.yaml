@@ -1,0 +1,210 @@
+# syntax=docker/sandbox-kit:3
+schemaVersion: "3"
+kind: mixin
+version: "0.2.0"
+displayName: Desktop base
+description: >-
+  Shared plumbing for GUI apps on the sbx display: trusts the sbx TLS proxy CA
+  in the NSS db (Chromium/Electron), makes the sbx host session available to
+  apps started at boot (host clipboard, host browser) and adds UTF-8 locales.
+capabilities:
+  - type: com.docker.sandbox/network-policy@1
+    config:
+      install:
+        allow:
+          - "deb.debian.org"
+          - "security.debian.org"
+          - "dhi.io"
+          - "archive.ubuntu.com"
+          - "security.ubuntu.com"
+          - "ports.ubuntu.com"
+
+  - type: com.docker.sandbox/agent-context@1
+    config:
+      content: |
+        desktop-base is installed:
+        - GUI apps should be launched via `sbx-desktop-run <cmd>` (or source
+          ~/.local/bin/sbx-desktop-env.sh). It sets the sbx host session, UTF-8
+          locale and puts session-aware wrappers for xdg-open, wl-copy, wl-paste,
+          xclip, xsel and pbcopy first in PATH.
+        - The sbx proxy CA is imported into ~/.pki/nssdb on every start, so
+          Chromium/Electron apps trust HTTPS through the sbx proxy.
+        - Host clipboard/browser need the session id written by an interactive
+          shell to /tmp/sbx-host-session-id. If they fail with HTTP 500 in an app
+          started at boot, open a sandbox shell once.
+
+  - type: com.docker.sandbox/lifecycle@1
+    config:
+      install:
+        - command:
+            - bash
+            - -lc
+            - |
+              set -euo pipefail
+              # ── EDIT HERE ────────────────────────────────────────────────
+              # Space-separated; the first one becomes LC_CTYPE for apps
+              DESKTOP_LOCALES="cs_CZ.UTF-8"
+              # ─────────────────────────────────────────────────────────────
+
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update
+              apt-get install -y --no-install-recommends \
+                ca-certificates libnss3-tools locales libx11-data
+              rm -rf /var/lib/apt/lists/*
+
+              # DHI images have no /etc/locale.gen, so call localedef directly.
+              # Kit files may only live under /home/agent, so this list (written
+              # by root at install time) goes to /etc.
+              : > /etc/sbx-desktop-locales
+              for loc in $DESKTOP_LOCALES; do
+                if localedef -i "${loc%%.*}" -f "${loc#*.}" "$loc"; then
+                  echo "$loc" >> /etc/sbx-desktop-locales
+                else
+                  echo "WARN: locale $loc not generated" >&2
+                fi
+              done
+
+              # Interactive sbx shells carry SBX_HOST_SESSION_ID, startup commands
+              # don't. Every interactive shell records it for apps started at boot.
+              hook='
+              # sbx-desktop: share the sbx host session with apps started at boot
+              if [ -n "${SBX_HOST_SESSION_ID:-}" ]; then
+                (umask 077; printf "%s" "$SBX_HOST_SESSION_ID" > /tmp/sbx-host-session-id) 2>/dev/null || true
+              fi'
+              for rc in /etc/bash.bashrc /etc/zsh/zshrc; do
+                [ -f "$rc" ] || continue
+                grep -q 'sbx-desktop: share the sbx host session' "$rc" \
+                  || printf '%s\n' "$hook" >> "$rc"
+              done
+          user: "0"
+          description: Install NSS tools and locales, wire up sbx host session
+
+      # All kit files live in /home/agent/.local/bin: with files in /opt and /etc
+      # the kit apply failed (kit_apply_failed), while kits that only write to
+      # the agent's home (vscode, paradev) apply fine.
+      files:
+        # Source from app launchers, or use sbx-desktop-run
+        - path: /home/agent/.local/bin/sbx-desktop-env.sh
+          mode: "0644"
+          content: |
+            # shellcheck shell=sh
+            SBX_DESKTOP_WRAPPERS=/home/agent/.local/share/sbx-desktop/bin
+            SBX_DESKTOP_SESSION_FILE=/tmp/sbx-host-session-id
+
+            if [ -z "${SBX_HOST_SESSION_ID:-}" ] && [ -r "$SBX_DESKTOP_SESSION_FILE" ]; then
+              SBX_HOST_SESSION_ID="$(cat "$SBX_DESKTOP_SESSION_FILE")"
+              export SBX_HOST_SESSION_ID
+            fi
+
+            if [ -d "$SBX_DESKTOP_WRAPPERS" ]; then
+              case ":$PATH:" in
+                *":$SBX_DESKTOP_WRAPPERS:"*) ;;
+                *) PATH="$SBX_DESKTOP_WRAPPERS:$PATH"; export PATH ;;
+              esac
+            fi
+
+            LANG="${LANG:-C.UTF-8}"; export LANG
+            if [ -z "${LC_CTYPE:-}" ] && [ -s /etc/sbx-desktop-locales ]; then
+              _loc="$(head -n1 /etc/sbx-desktop-locales)"
+              # locale -a prints e.g. cs_CZ.utf8 for cs_CZ.UTF-8
+              _norm() { printf '%s\n' "$1" | tr 'A-Z' 'a-z' | tr -d '-'; }
+              # no grep -q: an early exit could SIGPIPE tr under `set -o pipefail`
+              if locale -a 2>/dev/null | tr 'A-Z' 'a-z' | tr -d '-' | grep -x "$(_norm "$_loc")" >/dev/null; then
+                LC_CTYPE="$_loc"; export LC_CTYPE
+              fi
+              unset _loc
+            fi
+
+        - path: /home/agent/.local/bin/sbx-desktop-run
+          mode: "0755"
+          content: |
+            #!/bin/sh
+            # Usage: sbx-desktop-run <command> [args...]
+            . /home/agent/.local/bin/sbx-desktop-env.sh
+            exec "$@"
+
+        # Symlinked at startup as xdg-open, wl-copy, wl-paste, xclip, xsel, pbcopy
+        # in ~/.local/share/sbx-desktop/bin. Re-reads the session at call time
+        # (it changes when you reattach), then runs sbx's helper.
+        - path: /home/agent/.local/bin/sbx-host-helper
+          mode: "0755"
+          content: |
+            #!/bin/sh
+            name="$(basename "$0")"
+            if [ -r /tmp/sbx-host-session-id ]; then
+              SBX_HOST_SESSION_ID="$(cat /tmp/sbx-host-session-id)"
+              export SBX_HOST_SESSION_ID
+            fi
+            if [ -x "/usr/local/bin/$name" ]; then
+              exec "/usr/local/bin/$name" "$@"
+            fi
+            # No sbx helper: next match in PATH that is not the wrapper directory
+            self_dir="$(cd "$(dirname "$0")" && pwd)"
+            IFS=:
+            for d in $PATH; do
+              [ "$d" = "$self_dir" ] && continue
+              [ -x "$d/$name" ] && exec "$d/$name" "$@"
+            done
+            echo "$name: not found" >&2
+            exit 127
+
+        # Runs on every sandbox start, as the desktop user (uid 1000).
+        # Never fails the start: problems are reported, not fatal.
+        - path: /home/agent/.local/bin/sbx-desktop-startup
+          mode: "0755"
+          content: |
+            #!/bin/sh
+            set -u
+            HOME="$(getent passwd "$(id -u)" | cut -d: -f6)"; export HOME
+            warn() { echo "sbx-desktop: $*" >&2; }
+
+            # Session-aware wrappers for sbx's host helpers
+            wrappers="$HOME/.local/share/sbx-desktop/bin"
+            mkdir -p "$wrappers"
+            for name in xdg-open wl-copy wl-paste xclip xsel pbcopy; do
+              ln -sfn "$HOME/.local/bin/sbx-host-helper" "$wrappers/$name"
+            done
+
+            # Session id, if sbx passed one to startup commands
+            if [ -n "${SBX_HOST_SESSION_ID:-}" ]; then
+              (umask 077; printf '%s' "$SBX_HOST_SESSION_ID" > /tmp/sbx-host-session-id) \
+                || warn "cannot write /tmp/sbx-host-session-id"
+            fi
+
+            # Chromium/Electron trust only the NSS db, not the system CA store,
+            # so the sbx TLS proxy CA must be imported there (else net_error -202).
+            ca=/usr/local/share/ca-certificates/proxy-ca.crt
+            if [ ! -f "$ca" ] && [ -n "${PROXY_CA_CERT_B64:-}" ]; then
+              ca="$(mktemp)"
+              printf '%s' "$PROXY_CA_CERT_B64" | base64 -d > "$ca"
+            fi
+            if [ ! -f "$ca" ]; then
+              warn "no sbx proxy CA found, skipping NSS import"
+              exit 0
+            fi
+            db="$HOME/.pki/nssdb"
+            mkdir -p "$db" && chmod 700 "$HOME/.pki" "$db"
+            [ -f "$db/cert9.db" ] || certutil -d "sql:$db" -N --empty-password \
+              || { warn "cannot create NSS db $db"; exit 0; }
+            # Re-import every start: the proxy CA can differ per sandbox
+            certutil -d "sql:$db" -D -n sbx-proxy-ca >/dev/null 2>&1 || true
+            if certutil -d "sql:$db" -A -t "C,," -n sbx-proxy-ca -i "$ca"; then
+              echo "sbx-desktop: sbx proxy CA imported into $db"
+            else
+              warn "failed to import sbx proxy CA into $db"
+            fi
+            exit 0
+
+      startup:
+        # Not in background, so it finishes before apps that need the CA.
+        # Kits are applied in alphabetical order; app kits that need this
+        # should still tolerate it being late (see README).
+        - command:
+            - setpriv
+            - --reuid=1000
+            - --regid=1000
+            - --init-groups
+            - /home/agent/.local/bin/sbx-desktop-startup
+          user: "0"
+          env: [PATH, PROXY_CA_CERT_B64, SBX_HOST_SESSION_ID]
+          description: Import sbx proxy CA into NSS db, record host session

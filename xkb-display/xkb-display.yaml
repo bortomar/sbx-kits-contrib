@@ -1,0 +1,278 @@
+# syntax=docker/sandbox-kit:3
+schemaVersion: "3"
+kind: mixin
+version: "0.2.2"
+displayName: XKB display
+description: >-
+  Workaround for the US-only keymap of the sbx display: runs a nested sway
+  compositor with its own keyboard layout on top of it and syncs its clipboard
+  with the host. GUI app kits connect to its socket instead of the sbx display.
+capabilities:
+  - type: com.docker.sandbox/network-policy@1
+    config:
+      install:
+        allow:
+          - "deb.debian.org"
+          - "security.debian.org"
+          - "dhi.io"
+          - "archive.ubuntu.com"
+          - "security.ubuntu.com"
+          - "ports.ubuntu.com"
+
+  - type: com.docker.sandbox/agent-context@1
+    config:
+      content: |
+        xkb-display is installed: a nested sway compositor (window "wlroots" on the
+        host) with its own keyboard layout, because the sbx display only sends a
+        US keymap.
+        - GUI apps should source ~/.local/bin/xkb-display-env.sh before starting;
+          it sets WAYLAND_DISPLAY=/tmp/xkb-display/wayland once sway is up.
+        - Layout and options: ~/.config/xkb-display.conf, then
+          `xkb-display restart` (this closes apps running on it). Empty layout
+          disables the compositor.
+        - Apps share one host window as tabs: Ctrl+Alt+PageUp/PageDown switches.
+        - Clipboard copied in those apps is synced to the host. `xkb-display log`
+          shows the compositor and clipboard log.
+
+  - type: com.docker.sandbox/lifecycle@1
+    config:
+      install:
+        - command:
+            - bash
+            - -lc
+            - |
+              set -euo pipefail
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update
+              apt-get install -y --no-install-recommends \
+                sway wl-clipboard fonts-dejavu-core
+              rm -rf /var/lib/apt/lists/*
+          user: "0"
+          description: Install sway and wl-clipboard
+
+      # All kit files live in /home/agent/.local/bin: with files in /opt and /etc
+      # the kit apply failed (kit_apply_failed). The config file is created at
+      # runtime in ~/.config, so user edits survive.
+      files:
+        # Source from app launchers before starting the app
+        - path: /home/agent/.local/bin/xkb-display-env.sh
+          mode: "0644"
+          content: |
+            # shellcheck shell=sh
+            XKB_DISPLAY_SOCKET=/tmp/xkb-display/wayland
+            _xkb_layout=cz,us
+            if [ -r /home/agent/.config/xkb-display.conf ]; then
+              _xkb_layout="$(. /home/agent/.config/xkb-display.conf; printf '%s' "${XKB_DISPLAY_LAYOUT-}")"
+            fi
+            if [ -n "$_xkb_layout" ]; then
+              # sway starts in the background at boot; wait up to XKB_DISPLAY_WAIT s
+              _i=0
+              while [ ! -S "$XKB_DISPLAY_SOCKET" ] && [ "$_i" -lt $(( ${XKB_DISPLAY_WAIT:-15} * 2 )) ]; do
+                sleep 0.5; _i=$((_i + 1))
+              done
+              if [ -S "$XKB_DISPLAY_SOCKET" ]; then
+                WAYLAND_DISPLAY="$XKB_DISPLAY_SOCKET"; export WAYLAND_DISPLAY
+              else
+                echo "xkb-display: compositor not ready, using the sbx display (US keymap)" >&2
+              fi
+              unset _i
+            fi
+            unset _xkb_layout
+
+        # Runs at boot as uid 1000; keeps sway running, restarts it when it exits
+        - path: /home/agent/.local/bin/xkb-display-session
+          mode: "0755"
+          content: |
+            #!/usr/bin/env bash
+            set -uo pipefail
+            OUTER=/run/display/wayland-0
+            RUNDIR=/tmp/xkb-display
+            LOG=/tmp/xkb-display.log
+            exec >>"$LOG" 2>&1
+            log() { echo "[$(date -Is)] $*"; }
+
+            HOME="$(getent passwd "$(id -u)" | cut -d: -f6)"; export HOME
+            CONF="$HOME/.config/xkb-display.conf"
+            if [ ! -f "$CONF" ]; then
+              mkdir -p "$(dirname "$CONF")"
+              cat > "$CONF" <<'EOF'
+            # Keyboard layout(s) for apps on the nested compositor (xkb names,
+            # comma-separated). Empty = compositor disabled, apps use the sbx
+            # display directly (US keymap). Apply with: xkb-display restart
+            XKB_DISPLAY_LAYOUT="cz,us"
+            XKB_DISPLAY_OPTIONS="grp:alt_shift_toggle"
+
+            # Host -> sandbox clipboard sync. Off by default: it polls the host
+            # clipboard every second and copies everything into the sandbox.
+            # Also needs on the host: sbx settings set clipboard.textPaste true
+            XKB_DISPLAY_CLIPBOARD_IN=0
+            EOF
+              log "created default $CONF"
+            fi
+
+            # sbx display may show up a moment after boot
+            for _ in $(seq 60); do [ -S "$OUTER" ] && break; sleep 0.5; done
+            if [ ! -S "$OUTER" ]; then
+              log "no sbx display at $OUTER (sandbox created without --display?), not starting"
+              exit 0
+            fi
+
+            mkdir -p "$RUNDIR" && chmod 700 "$RUNDIR"
+            while :; do
+              XKB_DISPLAY_LAYOUT=cz,us XKB_DISPLAY_OPTIONS= XKB_DISPLAY_CLIPBOARD_IN=0
+              # shellcheck disable=SC1090
+              [ -r "$CONF" ] && . "$CONF"
+              if [ -z "$XKB_DISPLAY_LAYOUT" ]; then
+                log "XKB_DISPLAY_LAYOUT is empty, compositor disabled"
+                exit 0
+              fi
+              export XKB_DISPLAY_CLIPBOARD_IN
+
+              conf="$RUNDIR/sway.conf"
+              {
+                echo "xwayland disable"
+                echo "font pango:DejaVu Sans Mono 9"
+                echo "default_border none"
+                echo "default_floating_border none"
+                echo "workspace_layout tabbed"
+                # no tab bar while only one app is open
+                echo "hide_edge_borders --i3 none"
+                echo "focus_on_window_activation focus"
+                echo "input type:keyboard {"
+                echo "    xkb_layout $XKB_DISPLAY_LAYOUT"
+                [ -n "$XKB_DISPLAY_OPTIONS" ] && echo "    xkb_options $XKB_DISPLAY_OPTIONS"
+                echo "}"
+                echo "bindsym Ctrl+Alt+Prior focus prev"
+                echo "bindsym Ctrl+Alt+Next focus next"
+                # stable socket path for apps, whatever name sway picked
+                echo "exec ln -sfn \"\$XDG_RUNTIME_DIR/\$WAYLAND_DISPLAY\" $RUNDIR/wayland"
+                echo "exec $HOME/.local/bin/xkb-display-clipboard-bridge"
+              } > "$conf"
+
+              # leftovers of earlier sway runs (/tmp can survive a sandbox restart)
+              rm -f "$RUNDIR/wayland" "$RUNDIR"/wayland-* "$RUNDIR"/sway-ipc.*.sock
+              log "starting sway (layout=$XKB_DISPLAY_LAYOUT options=$XKB_DISPLAY_OPTIONS)"
+              WAYLAND_DISPLAY="$OUTER" XDG_RUNTIME_DIR="$RUNDIR" \
+                WLR_BACKENDS=wayland WLR_RENDERER=pixman \
+                sway --config "$conf"
+              log "sway exited (rc=$?), restarting in 2 s"
+              rm -f "$RUNDIR/wayland"
+              sleep 2
+            done
+
+        # Started by sway: syncs the nested clipboard with the host through
+        # sbx's own helpers in /usr/local/bin
+        - path: /home/agent/.local/bin/xkb-display-clipboard-bridge
+          mode: "0755"
+          content: |
+            #!/usr/bin/env bash
+            set -uo pipefail
+            exec >>/tmp/xkb-display.log 2>&1
+            export XKB_DISPLAY_OUTER=/run/display/wayland-0
+            export XKB_DISPLAY_CLIP_STATE="$XDG_RUNTIME_DIR/clip.sha"
+            : > "$XKB_DISPLAY_CLIP_STATE"
+            echo "[$(date -Is)] clipboard bridge start inner=$WAYLAND_DISPLAY in=${XKB_DISPLAY_CLIPBOARD_IN:-0}"
+
+            load_session() {
+              # written by interactive shells (desktop-base kit) or startup
+              if [ -r /tmp/sbx-host-session-id ]; then
+                SBX_HOST_SESSION_ID="$(cat /tmp/sbx-host-session-id)"; export SBX_HOST_SESSION_ID
+              fi
+            }
+
+            # Nested -> host: real wl-paste (sway has data-control) feeds sbx's wl-copy
+            /usr/bin/wl-paste --type text --watch "$HOME/.local/bin/xkb-display-clip-out" &
+            watch_pid=$!
+            poll_pid=
+
+            # Host -> nested (opt-in): poll sbx's wl-paste
+            if [ "${XKB_DISPLAY_CLIPBOARD_IN:-0}" = "1" ]; then
+              tmp="$(mktemp)"
+              while sleep 1; do
+                load_session
+                WAYLAND_DISPLAY="$XKB_DISPLAY_OUTER" /usr/local/bin/wl-paste --no-newline >"$tmp" 2>/dev/null \
+                  || WAYLAND_DISPLAY="$XKB_DISPLAY_OUTER" /usr/local/bin/wl-paste >"$tmp" 2>/dev/null \
+                  || continue
+                [ -s "$tmp" ] || continue
+                sum="$(sha256sum <"$tmp" | cut -d' ' -f1)"
+                [ "$sum" = "$(cat "$XKB_DISPLAY_CLIP_STATE")" ] && continue
+                echo "$sum" >"$XKB_DISPLAY_CLIP_STATE"
+                /usr/bin/wl-copy <"$tmp"
+                echo "[$(date -Is)] clipboard host -> nested ($(wc -c <"$tmp") B)"
+              done &
+              poll_pid=$!
+            fi
+
+            # wl-paste exits when sway goes away; don't leave the poller behind
+            wait "$watch_pid"
+            [ -n "$poll_pid" ] && kill "$poll_pid" 2>/dev/null
+            echo "[$(date -Is)] clipboard bridge stop"
+
+        - path: /home/agent/.local/bin/xkb-display-clip-out
+          mode: "0755"
+          content: |
+            #!/usr/bin/env bash
+            set -uo pipefail
+            # Called by wl-paste --watch with the new selection on stdin
+            [ "${CLIPBOARD_STATE:-data}" = "data" ] || exit 0
+            if [ -r /tmp/sbx-host-session-id ]; then
+              SBX_HOST_SESSION_ID="$(cat /tmp/sbx-host-session-id)"; export SBX_HOST_SESSION_ID
+            fi
+            tmp="$(mktemp)"; trap 'rm -f "$tmp"' EXIT
+            cat >"$tmp"
+            [ -s "$tmp" ] || exit 0
+            sum="$(sha256sum <"$tmp" | cut -d' ' -f1)"
+            [ "$sum" = "$(cat "$XKB_DISPLAY_CLIP_STATE" 2>/dev/null)" ] && exit 0
+            echo "$sum" >"$XKB_DISPLAY_CLIP_STATE"
+            if WAYLAND_DISPLAY="$XKB_DISPLAY_OUTER" /usr/local/bin/wl-copy <"$tmp"; then
+              echo "[$(date -Is)] clipboard nested -> host ($(wc -c <"$tmp") B)"
+            else
+              echo "[$(date -Is)] clipboard nested -> host FAILED (open a sandbox shell to refresh the sbx session)"
+            fi
+
+        - path: /home/agent/.local/bin/xkb-display
+          mode: "0755"
+          content: |
+            #!/bin/sh
+            # Usage: xkb-display [status|restart|log [lines]|config|msg <sway command>]
+            usage="usage: xkb-display [status|restart|log [lines]|config|msg <sway command>]"
+            case "${1:-status}" in
+              status)
+                if [ -S /tmp/xkb-display/wayland ]; then
+                  echo "running, socket /tmp/xkb-display/wayland"
+                else
+                  echo "not running"
+                fi
+                pgrep -a -x sway || true
+                ;;
+              restart)
+                # the session loop restarts sway and re-reads the config
+                if pkill -x sway; then
+                  echo "sway restarting; apps that were running on it were closed"
+                else
+                  echo "sway is not running; it is started at sandbox boot"
+                fi
+                ;;
+              log) tail -n "${2:-50}" /tmp/xkb-display.log ;;
+              config) echo "$HOME/.config/xkb-display.conf" ;;
+              msg)
+                # run a sway command on the running compositor, e.g.
+                #   xkb-display msg hide_edge_borders --i3 none
+                shift
+                pid="$(pgrep -x -n sway)" || { echo "sway is not running" >&2; exit 1; }
+                SWAYSOCK="/tmp/xkb-display/sway-ipc.$(id -u).$pid.sock" exec swaymsg -- "$@"
+                ;;
+              *) echo "$usage" >&2; exit 2 ;;
+            esac
+
+      startup:
+        - command:
+            - setpriv
+            - --reuid=1000
+            - --regid=1000
+            - --init-groups
+            - /home/agent/.local/bin/xkb-display-session
+          user: "0"
+          background: true
+          env: [PATH, SBX_HOST_SESSION_ID]
+          description: Run nested sway compositor with its own keyboard layout
