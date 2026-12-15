@@ -1,0 +1,107 @@
+# syntax=docker/sandbox-kit:3
+schemaVersion: "3"
+kind: mixin
+version: "0.1.0"
+displayName: Paradev
+description: >-
+  Installs the Paradev desktop app (formerly Superset) in the sandbox and
+  opens it in a window on the host desktop via --display.
+capabilities:
+  - type: com.docker.sandbox/network-policy@1
+    config:
+      install:
+        allow:
+          - "archive.ubuntu.com"
+          - "security.ubuntu.com"
+          - "ports.ubuntu.com"
+          # .deb download (GitHub releases redirect to these hosts)
+          - "github.com"
+          - "objects.githubusercontent.com"
+          - "release-assets.githubusercontent.com"
+      runtime:
+        allow:
+          - "github.com"
+          - "api.github.com"
+          # TODO: add Paradev backend hosts, see `sbx policy log <sandbox>`
+
+  - type: com.docker.sandbox/agent-context@1
+    config:
+      content: |
+        Paradev (Electron desktop app) runs in a window on the host desktop.
+        To reopen a closed window, run `paradev &`.
+        If no window appears, check that the sandbox was created with --display.
+
+  - type: com.docker.sandbox/lifecycle@1
+    config:
+      install:
+        - command:
+            - bash
+            - -lc
+            - |
+              set -euo pipefail
+              PARADEV_VERSION="2.0.16"
+              # TODO: replace with the URL you downloaded the .deb from
+              PARADEV_DEB_URL="https://github.com/ParadevAI/Paradev/releases/download/desktop-v2.0.16/paradev-2.0.16-amd64.deb"
+
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update
+              apt-get install -y --no-install-recommends ca-certificates curl dbus-x11
+
+              # Electron runtime libs not declared in the .deb.
+              # Ubuntu 24.04+/Debian 13+ use *t64 names, fall back to old names.
+              install_pkg() {
+                apt-get install -y --no-install-recommends "$1" \
+                  || apt-get install -y --no-install-recommends "$2"
+              }
+              install_pkg libasound2t64       libasound2
+              install_pkg libcups2t64         libcups2
+              install_pkg libatk-bridge2.0-0t64 libatk-bridge2.0-0
+              install_pkg libatk1.0-0t64      libatk1.0-0
+              apt-get install -y --no-install-recommends \
+                libgbm1 libxss1 libxkbcommon0 libxcomposite1 libxdamage1 \
+                libxrandr2 libdrm2 libpango-1.0-0 libcairo2 libxshmfence1 \
+                libnspr4 libnss3 libwayland-client0 libwayland-egl1
+
+              curl -fsSL -o /tmp/paradev.deb "$PARADEV_DEB_URL"
+              apt-get install -y /tmp/paradev.deb
+              rm -f /tmp/paradev.deb
+              rm -rf /var/lib/apt/lists/*
+          user: "0"
+          description: Install Paradev desktop app and Electron runtime deps
+
+      files:
+        - path: /home/agent/.local/bin/paradev
+          mode: "0755"
+          content: |
+            #!/usr/bin/env bash
+            set -euo pipefail
+
+            if [ ! -S /run/display/wayland-0 ]; then
+              echo "Paradev: no display socket at /run/display/wayland-0." >&2
+              echo "Recreate the sandbox with: sbx create ... --display --kit <path-to-kit>" >&2
+              exit 1
+            fi
+
+            HOME_DIR="$(getent passwd 1000 | cut -d: -f6)"
+            export HOME="$HOME_DIR"
+            export WAYLAND_DISPLAY=/run/display/wayland-0
+
+            exec dbus-run-session paradev-desktop \
+              --ozone-platform=wayland \
+              --disable-gpu \
+              --disable-gpu-compositing \
+              --no-sandbox \
+              --disable-dev-shm-usage \
+              "$@"
+
+      startup:
+        - command:
+            - setpriv
+            - --reuid=1000
+            - --regid=1000
+            - --init-groups
+            - /home/agent/.local/bin/paradev
+          user: "0"
+          background: true
+          env: [WORKSPACE_DIR, PATH]
+          description: Launch Paradev on the host display
