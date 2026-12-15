@@ -30,6 +30,9 @@ capabilities:
         Paradev (Electron desktop app) runs in a window on the host desktop.
         To reopen a closed window, run `paradev &`.
         If no window appears, check that the sandbox was created with --display.
+        There is no browser in the sandbox: URLs Paradev tries to open are
+        logged to /tmp/paradev-open-url.log. Sign-in: open the logged URL on
+        the host, then run `paradev-auth '<final 127.0.0.1:51741 URL>'`.
 
   - type: com.docker.sandbox/lifecycle@1
     config:
@@ -85,6 +88,8 @@ capabilities:
             HOME_DIR="$(getent passwd 1000 | cut -d: -f6)"
             export HOME="$HOME_DIR"
             export WAYLAND_DISPLAY=/run/display/wayland-0
+            # Use our xdg-open shim: no browser inside the sandbox
+            export PATH="/home/agent/.local/bin:$PATH"
 
             exec dbus-run-session paradev-desktop \
               --ozone-platform=wayland \
@@ -93,6 +98,29 @@ capabilities:
               --no-sandbox \
               --disable-dev-shm-usage \
               "$@"
+
+        # Electron's shell.openExternal() calls xdg-open. There is no browser in
+        # the sandbox, so log the URL for the user to open on the host instead.
+        - path: /home/agent/.local/bin/xdg-open
+          mode: "0755"
+          content: |
+            #!/bin/sh
+            printf '%s\n' "$1" >> /tmp/paradev-open-url.log
+            printf '[paradev] open on host: %s\n' "$1" >&2
+
+        # Finish OAuth: the browser on the host redirects to
+        # http://127.0.0.1:51741/auth/callback?... which only exists in the sandbox.
+        # Usage: paradev-auth '<URL copied from host browser address bar>'
+        - path: /home/agent/.local/bin/paradev-auth
+          mode: "0755"
+          content: |
+            #!/usr/bin/env bash
+            set -euo pipefail
+            url="${1:?usage: paradev-auth '<http://127.0.0.1:51741/auth/callback?...>'}"
+            query="${url#*\?}"
+            port="${DESKTOP_NOTIFICATIONS_PORT:-51741}"
+            curl -fsS -o /dev/null -w 'HTTP %{http_code}\n' \
+              "http://127.0.0.1:${port}/auth/callback?${query}"
 
       startup:
         - command:
