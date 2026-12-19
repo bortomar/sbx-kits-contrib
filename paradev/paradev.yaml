@@ -1,7 +1,7 @@
 # syntax=docker/sandbox-kit:3
 schemaVersion: "3"
 kind: mixin
-version: "0.6.0"
+version: "0.7.0"
 displayName: Paradev
 description: >-
   Installs the Paradev desktop app (formerly Superset) in the sandbox and
@@ -36,10 +36,14 @@ capabilities:
         To reopen a closed window, run `paradev &`.
         If no window appears, check that the sandbox was created with --display.
 
-        Sign-in: Paradev opens the sign-in page in the host browser. After
-        signing in, the browser ends on a failing
-        http://127.0.0.1:51741/auth/callback?... page (that port only exists in
-        the sandbox). Copy that URL and run `paradev-auth '<URL>'` in the sandbox.
+        Sign-in: Paradev opens the sign-in page in the host browser, which then
+        redirects to http://127.0.0.1:51741/auth/callback?... on the host.
+        - If the sandbox publishes that port (`sbx create ... -p
+          127.0.0.1:51741:51742`, or later `sbx port publish <sandbox>
+          127.0.0.1:51741:51742`), sign-in finishes by itself: paradev-callback-relay
+          forwards sandbox port 51742 to Paradev's loopback-only 127.0.0.1:51741.
+        - Otherwise the browser shows a connection error. Copy that URL and run
+          `paradev-auth '<URL>'` in the sandbox.
         If the browser doesn't open, the sign-in URL is printed in
         /var/log/sbx-kit-startup.log ("Open this URL in your browser").
 
@@ -58,7 +62,7 @@ capabilities:
 
               export DEBIAN_FRONTEND=noninteractive
               apt-get update
-              apt-get install -y --no-install-recommends ca-certificates curl dbus-x11
+              apt-get install -y --no-install-recommends ca-certificates curl dbus-x11 socat
 
               # Electron runtime libs not declared in the .deb.
               # Ubuntu 24.04+/Debian 13+ use *t64 names, fall back to old names.
@@ -130,9 +134,34 @@ capabilities:
             curl -fsS -o /dev/null -w 'HTTP %{http_code}\n' \
               "http://127.0.0.1:${port}/auth/callback?${query}"
 
+        # Paradev's OAuth callback server listens on 127.0.0.1:51741 only, but sbx
+        # forwards published ports to the sandbox's network interface, not to its
+        # loopback. This relay makes the callback reachable as sandbox port 51742,
+        # so `-p 127.0.0.1:51741:51742` lets the host browser finish sign-in.
+        - path: /home/agent/.local/bin/paradev-callback-relay
+          mode: "0755"
+          content: |
+            #!/usr/bin/env bash
+            set -uo pipefail
+            exec >>/tmp/paradev-callback-relay.log 2>&1
+            target="${DESKTOP_NOTIFICATIONS_PORT:-51741}"
+            listen="${PARADEV_CALLBACK_RELAY_PORT:-51742}"
+            echo "[$(date -Is)] relay 0.0.0.0:$listen -> 127.0.0.1:$target"
+            exec socat "TCP-LISTEN:${listen},fork,reuseaddr" "TCP:127.0.0.1:${target}"
+
       startup:
-        # List this kit after desktop-base and xkb-display:
-        #   --kit ./desktop-base --kit ./xkb-display --kit ./paradev
+        # Kits are applied in alphabetical order; the launcher waits for the
+        # optional desktop-base and xkb-display kits on its own.
+        - command:
+            - setpriv
+            - --reuid=1000
+            - --regid=1000
+            - --init-groups
+            - /home/agent/.local/bin/paradev-callback-relay
+          user: "0"
+          background: true
+          env: [PATH]
+          description: Relay Paradev's sign-in callback port to the sandbox interface
         - command:
             - setpriv
             - --reuid=1000
